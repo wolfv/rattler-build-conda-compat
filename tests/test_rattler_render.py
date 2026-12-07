@@ -51,34 +51,22 @@ def test_environ_is_passed_to_rattler_build(env_recipe, snapshot) -> None:
         os.environ.pop("TEST_SHOULD_BE_PASSED", None)
 
 
-def test_metadata_parse_recipe_flattens_staging(
+def test_metadata_parse_recipe_keeps_staging_outputs(
     feedstock_dir_with_recipe: Path, data_dir: Path
 ) -> None:
-    """Staging outputs must be merged into inheriting outputs before smithy
-    or any other consumer inspects ``MetaData.meta``. rattler-build's
-    --render-only drops them, so the compat layer flattens them itself in
-    ``parse_recipe()``.
+    """``parse_recipe()`` returns the recipe as written. Staging outputs are
+    resolved by rattler-build when rendering, not rewritten by this package.
     """
     (feedstock_dir_with_recipe / "recipe" / "recipe.yaml").write_text(
         (data_dir / "staging_outputs.yaml").read_text(),
         encoding="utf8",
     )
 
-    meta = MetaData(feedstock_dir_with_recipe).meta
+    meta = MetaData(feedstock_dir_with_recipe)
 
-    names = []
-    for output in meta["outputs"]:
-        for key in ("package", "staging"):
-            section = output.get(key)
-            if isinstance(section, dict) and "name" in section:
-                names.append(section["name"])
-                break
-    assert names == ["libfoo"]
-
-    libfoo = meta["outputs"][0]
-    assert "inherit" not in libfoo
-    assert libfoo["requirements"]["build"]
-    assert "source" in libfoo
+    outputs = meta.meta["outputs"]
+    assert "staging" in outputs[0]
+    assert outputs[1]["inherit"] == "libfoo-build"
 
 
 def test_metadata_with_variant_dependent_context(
@@ -365,41 +353,6 @@ build:
     assert {meta.build_number() for meta, _, _ in rendered} == {111}
 
 
-def test_staging_recipe_renders_without_symlinks(
-    feedstock_dir_with_recipe: Path, staging_use_keys_variants_file: Path, monkeypatch
-) -> None:
-    """Regression test for
-    https://github.com/conda-forge/rattler-build-conda-compat/issues/120.
-
-    Creating symlinks fails on Windows without developer mode; the recipe
-    files must then be copied instead.
-    """
-
-    def no_symlinks(*_args: object, **_kwargs: object) -> None:
-        msg = "symbolic link privilege not held"
-        raise OSError(msg)
-
-    monkeypatch.setattr(os, "symlink", no_symlinks)
-
-    recipe_dir = feedstock_dir_with_recipe / "recipe"
-    (recipe_dir / "recipe.yaml").write_text(
-        staging_use_keys_variants_file.read_text(), encoding="utf8"
-    )
-    (recipe_dir / "variants.yaml").write_text("hardening:\n  - none\n  - debug\n", encoding="utf8")
-    (recipe_dir / "patches").mkdir()
-    (recipe_dir / "patches" / "fix.patch").write_text("", encoding="utf8")
-
-    rendered = render(
-        str(recipe_dir / "recipe.yaml"),
-        variants={"c_compiler": ["gcc"], "c_compiler_version": ["14"]},
-        platform="linux",
-        arch="64",
-    )
-
-    repro_metas = [meta for meta, _, _ in rendered if meta.name() == "repro"]
-    assert {meta.config.variant["hardening"] for meta in repro_metas} == {"none", "debug"}
-
-
 @pytest.mark.skipif(
     not _rattler_build_supports_no_config(),
     reason="rattler-build does not support --no-config",
@@ -501,3 +454,88 @@ def test_staging_script_env_vars_are_used(
             "aarch64",
             "x86_64",
         }
+
+
+_STAGING_PROBE_HEADER = """\
+context:
+  version: "1"
+recipe:
+  name: probe
+  version: ${{ version }}
+outputs:
+"""
+
+_STAGING_PROBES = {
+    # inline script content, while the inheriting output has its own script
+    "inline_script": """\
+  - staging:
+      name: st
+    build:
+      script: echo ${{ foo }}
+  - package:
+      name: out
+    inherit: st
+    build:
+      script: echo own
+""",
+    # variant-dependent source, while the inheriting output has its own source
+    "source": """\
+  - staging:
+      name: st
+    source:
+      url: https://example.com/${{ foo }}.tar.gz
+      sha256: 0000000000000000000000000000000000000000000000000000000000000000
+    build:
+      script: echo hi
+  - package:
+      name: out
+    inherit: st
+    source:
+      url: https://example.com/other.tar.gz
+      sha256: 0000000000000000000000000000000000000000000000000000000000000000
+    build:
+      script: echo own
+""",
+    "ignore_run_exports": """\
+  - staging:
+      name: st
+    build:
+      script: echo hi
+    requirements:
+      host:
+        - zlib
+      ignore_run_exports:
+        by_name:
+          - ${{ foo }}
+  - package:
+      name: out
+    inherit: st
+    build:
+      script: echo own
+""",
+}
+
+
+@pytest.mark.parametrize("probe", sorted(_STAGING_PROBES))
+def test_staging_variables_are_used_by_inheriting_outputs(
+    feedstock_dir_with_recipe: Path, probe: str
+) -> None:
+    """A variant variable referenced anywhere in a staging output is used by
+    the outputs inheriting from it, as rattler-build itself reports.
+    """
+    recipe_dir = feedstock_dir_with_recipe / "recipe"
+    (recipe_dir / "recipe.yaml").write_text(
+        _STAGING_PROBE_HEADER + _STAGING_PROBES[probe], encoding="utf8"
+    )
+
+    rendered = render(
+        str(recipe_dir / "recipe.yaml"),
+        variants={"foo": ["a", "b"]},
+        platform="linux",
+        arch="64",
+    )
+
+    assert len(rendered) == 2
+    for meta, _, _ in rendered:
+        assert "foo" in meta.get_used_vars()
+        assert {v["foo"] for v in meta.config.input_variants} == {"a", "b"}
